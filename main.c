@@ -74,6 +74,7 @@ void term_handler(int signum);
 void term_child(int signum);
 int match( const char *reference, const char *buffer, ssize_t bufsize, int state );
 void write_pass( int fd );
+void write_pass2( int fd );
 
 struct {
     enum { PWT_STDIN, PWT_FILE, PWT_FD, PWT_PASS } pwtype;
@@ -86,6 +87,11 @@ struct {
     const char *pwprompt;
     int verbose;
     char *orig_password;
+
+    // Multi-prompt (2FA) support
+    const char *pw2prompt;
+    const char *password2;
+    char *orig_password2;
 } args;
 
 static void hide_password()
@@ -103,6 +109,20 @@ static void hide_password()
     args.orig_password = NULL;
 }
 
+static void hide_password2()
+{
+    assert(args.password2==NULL);
+
+    args.password2 = strdup(args.orig_password2);
+
+    while( *args.orig_password2 != '\0' ) {
+        *args.orig_password2 = '\0';
+        ++args.orig_password2;
+    }
+
+    args.orig_password2 = NULL;
+}
+
 static void show_help()
 {
     printf("Usage: " PACKAGE_NAME " [-f|-d|-p|-e[env_var]] [-hV] command parameters\n"
@@ -115,7 +135,11 @@ static void show_help()
             "   -v            Be verbose about what you're doing.\n"
             "   -h            Show help (this screen).\n"
             "   -V            Print version information.\n"
-            "At most one of -f, -d, -p or -e should be used.\n");
+            "At most one of -f, -d, -p or -e should be used.\n\n"
+            "Multi-prompt (2FA) options:\n"
+            "   -o password2  Provide second password (e.g., OTP token value).\n"
+            "   -O prompt2    Which string to detect for the second password prompt.\n"
+            "                 Defaults to the first prompt (-P) if not specified.\n");
 }
 
 // Parse the command line. Fill in the "args" global struct with the results. Return argv offset
@@ -133,7 +157,7 @@ static int parse_options( int argc, char *argv[] )
     fprintf(stderr, "Conflicting password source\n"); \
     error=RETURN_CONFLICTING_ARGUMENTS; }
 
-    while( (opt=getopt(argc, argv, "+f:d:p:P:he::Vv"))!=-1 && error==-1 ) {
+    while( (opt=getopt(argc, argv, "+f:d:p:P:o:O:he::Vv"))!=-1 && error==-1 ) {
         switch( opt ) {
         case 'f':
             // Password should come from a file
@@ -158,6 +182,14 @@ static int parse_options( int argc, char *argv[] )
             break;
         case 'P':
             args.pwprompt=optarg;
+            break;
+        case 'o':
+            // Second password for multi-prompt (2FA) mode
+            args.orig_password2=optarg;
+            break;
+        case 'O':
+            // Second prompt string for multi-prompt (2FA) mode
+            args.pw2prompt=optarg;
             break;
         case 'v':
             args.verbose++;
@@ -228,6 +260,10 @@ int main( int argc, char *argv[] )
 
     if( args.orig_password!=NULL ) {
         hide_password();
+    }
+
+    if( args.orig_password2!=NULL ) {
+        hide_password2();
     }
 
     return runprogram( argc-opt_offset, argv+opt_offset );
@@ -434,6 +470,7 @@ int handleoutput( int fd )
     // We are looking for the string
     static int prevmatch=0; // If the "password" prompt is repeated, we have the wrong password.
     static int state1, state2, state3;
+    static int state_p2; // match state for second prompt in 2FA mode
     static int firsttime = 1;
     static const char *compare1=PASSWORD_PROMPT; // Asking for a password
     static const char compare2[]="The authenticity of host "; // Asks to authenticate host
@@ -448,9 +485,14 @@ int handleoutput( int fd )
         compare1 = args.pwprompt;
     }
 
+    // In 2FA mode, the second prompt defaults to the first prompt if not specified
+    const char *compare_p2 = args.pw2prompt ? args.pw2prompt : compare1;
+
     if( args.verbose && firsttime ) {
         firsttime=0;
         fprintf(stderr, "SSHPASS: searching for password prompt using match \"%s\"\n", compare1);
+        if( args.password2 )
+            fprintf(stderr, "SSHPASS: multi-prompt mode, second prompt match \"%s\"\n", compare_p2);
     }
 
     int numread=read(fd, buffer, sizeof(buffer)-1 );
@@ -459,21 +501,65 @@ int handleoutput( int fd )
         fprintf(stderr, "SSHPASS: read: %s\n", buffer);
     }
 
-    state1=match( compare1, buffer, numread, state1 );
-
-    // Are we at a password prompt?
-    if( compare1[state1]=='\0' ) {
-        if( !prevmatch ) {
-            if( args.verbose )
-                fprintf(stderr, "SSHPASS: detected prompt. Sending password.\n");
-            write_pass( fd );
-            state1=0;
-            prevmatch=1;
+    if( args.password2 ) {
+        // Multi-prompt (2FA) mode
+        if( prevmatch==0 ) {
+            // Waiting for first prompt
+            state1=match( compare1, buffer, numread, state1 );
+            if( compare1[state1]=='\0' ) {
+                if( args.verbose )
+                    fprintf(stderr, "SSHPASS: detected first prompt. Sending first password.\n");
+                write_pass( fd );
+                state1=0;
+                prevmatch=1;
+            }
+        } else if( prevmatch==1 ) {
+            // First password sent, waiting for second prompt
+            state_p2=match( compare_p2, buffer, numread, state_p2 );
+            if( compare_p2[state_p2]=='\0' ) {
+                if( args.verbose )
+                    fprintf(stderr, "SSHPASS: detected second prompt. Sending second password.\n");
+                write_pass2( fd );
+                state_p2=0;
+                prevmatch=2;
+            } else if( args.pw2prompt ) {
+                // Only check for first prompt reappearance when prompts differ;
+                // when prompts are the same, the match above already handles it
+                state1=match( compare1, buffer, numread, state1 );
+                if( compare1[state1]=='\0' ) {
+                    if( args.verbose )
+                        fprintf(stderr, "SSHPASS: first prompt repeated. Wrong password. Terminating.\n");
+                    ret=RETURN_INCORRECT_PASSWORD;
+                }
+            }
         } else {
-            // Wrong password - terminate with proper error code
-            if( args.verbose )
-                fprintf(stderr, "SSHPASS: detected prompt, again. Wrong password. Terminating.\n");
-            ret=RETURN_INCORRECT_PASSWORD;
+            // Both passwords sent, check for prompt reappearance (wrong password)
+            state1=match( compare1, buffer, numread, state1 );
+            state_p2=match( compare_p2, buffer, numread, state_p2 );
+            if( compare1[state1]=='\0' || compare_p2[state_p2]=='\0' ) {
+                if( args.verbose )
+                    fprintf(stderr, "SSHPASS: prompt repeated after 2FA. Wrong password. Terminating.\n");
+                ret=RETURN_INCORRECT_PASSWORD;
+            }
+        }
+    } else {
+        // Single prompt mode (original behavior)
+        state1=match( compare1, buffer, numread, state1 );
+
+        // Are we at a password prompt?
+        if( compare1[state1]=='\0' ) {
+            if( !prevmatch ) {
+                if( args.verbose )
+                    fprintf(stderr, "SSHPASS: detected prompt. Sending password.\n");
+                write_pass( fd );
+                state1=0;
+                prevmatch=1;
+            } else {
+                // Wrong password - terminate with proper error code
+                if( args.verbose )
+                    fprintf(stderr, "SSHPASS: detected prompt, again. Wrong password. Terminating.\n");
+                ret=RETURN_INCORRECT_PASSWORD;
+            }
         }
     }
 
@@ -541,6 +627,12 @@ void write_pass( int fd )
         reliable_write( fd, "\n", 1 );
         break;
     }
+}
+
+void write_pass2( int fd )
+{
+    reliable_write( fd, args.password2, strlen( args.password2 ) );
+    reliable_write( fd, "\n", 1 );
 }
 
 void write_pass_fd( int srcfd, int dstfd )

@@ -5,6 +5,7 @@ sshpass \- noninteractive ssh password provider
 .SH SYNOPSIS
 .B sshpass
 .RB [ \-f\fIfilename | \-d\fInum | \-p\fIpassword | \-e[\fIenv_var ]]
+.RB [ \-o\fIpassword2 ]
 .RI [ options ] " command arguments"
 .br
 .SH DESCRIPTION
@@ -49,6 +50,22 @@ you can override the default with this option.
 .B \-v
 Be verbose. sshpass will output to stderr information that should help debug
 cases where the connection hangs, seemingly for no good reason.
+.SH MULTI-PROMPT (2FA) OPTIONS
+The following options enable multi-prompt mode, useful for two-factor
+authentication (2FA) where the server asks for a password and an OTP token
+in separate prompts.
+.TP
+.B \-o\fIpassword2\fP
+Provide a second password (e.g., an OTP token value) on the command line.
+When this option is given, sshpass enters multi-prompt mode: it answers the
+first prompt with the primary password, then waits for a second prompt and
+answers it with \fIpassword2\fP. The same security considerations as \fB\-p\fP
+apply.
+.TP
+.B \-O\fIprompt2\fP
+Set the prompt string to match for the second password prompt. If not
+specified, sshpass reuses the first prompt string (from \fB\-P\fP or the
+default).
 .SH SECURITY CONSIDERATIONS
 .P
 First and foremost, users of sshpass should realize that ssh's insistance on
@@ -107,6 +124,10 @@ rsync \-\-rsh='sshpass \-p 12345 ssh \-l test' host.example.com:path .
 To do the same from a bourne shell script in a marginally less exposed way:
 .PP
 SSHPASS=12345 rsync \-\-rsh='sshpass \-e ssh \-l test' host.example.com:path .
+.P
+Connect using 2FA with separate prompts for password and OTP token:
+.PP
+sshpass \-p mypassword \-P "First Factor:" \-o 123456 \-O "Second Factor:" ssh \-l user host.example.com
 .SH BUGS
 .P
 Sshpass utilizes the \fBpty\fR(7) interface to control the TTY for ssh. This interface,
